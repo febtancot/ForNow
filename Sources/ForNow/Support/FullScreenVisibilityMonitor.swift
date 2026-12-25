@@ -33,6 +33,12 @@ final class FullScreenVisibilityMonitor {
         self.timer = timer
     }
 
+    /// 停止轮询；之后可再次 `start()`。进行中的一次检测结果仍会回调，由调用方忽略。
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
     func refreshNow() {
         guard checkTask == nil else { return }
         let displayBoundsByID = displayBoundsProvider()

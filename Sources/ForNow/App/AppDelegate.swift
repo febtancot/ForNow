@@ -103,22 +103,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func importExternalFiles(_ urls: [URL], using notch: NotchController) {
-        let result = store.addFiles(at: urls)
-        let message = ExternalFileImportContract.feedbackMessage(
-            addedCount: result.added.count,
-            duplicateCount: result.duplicates.count,
-            failureCount: result.errors.count
-        )
+        // 复制与哈希在后台完成，外部应用发来大文件时不卡住界面。
+        Task { [store] in
+            let result = await store.importFiles(at: urls)
+            let message = ExternalFileImportContract.feedbackMessage(
+                addedCount: result.added.count,
+                duplicateCount: result.duplicates.count,
+                failureCount: result.errors.count
+            )
 
-        if let firstAdded = result.added.first {
-            notch.scrollTargetItemID = firstAdded.id
-            notch.scrollToTopRequest += 1
+            if let firstAdded = result.added.first {
+                notch.scrollTargetItemID = firstAdded.id
+                notch.scrollToTopRequest += 1
+            }
+            // 先展开再选中：open() 不会清空选择，但保持与反馈同一时刻出现。
+            notch.open()
+            if !result.duplicates.isEmpty {
+                notch.selection = Set(result.duplicates.map(\.id))
+            }
+            notch.feedback(message)
         }
-        if !result.duplicates.isEmpty {
-            notch.selection = Set(result.duplicates.map(\.id))
-        }
-        notch.open()
-        notch.feedback(message)
+    }
+
+    /// 退出前把进行中的录音停止并入库，避免录音随进程结束丢失。
+    func applicationWillTerminate(_ notification: Notification) {
+        notchController?.finishRecordingBeforeTermination()
     }
 
     private func displayIDUnderMouse() -> String? {

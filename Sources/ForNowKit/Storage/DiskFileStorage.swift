@@ -5,7 +5,7 @@ import Foundation
 /// 每个导入的文件放入一个以 UUID 命名的子目录中，保留其原始文件名：
 /// `<root>/<uuid>/<原文件名>`。这样既保证内部唯一（满足重名处理要求），
 /// 又能在拖出时还原原始文件名。
-public final class DiskFileStorage: StashFileStoring {
+public final class DiskFileStorage: StashFileStoring, @unchecked Sendable {
     public let rootDirectory: URL
     private let fileManager: FileManager
 
@@ -46,7 +46,12 @@ public final class DiskFileStorage: StashFileStoring {
     public func importData(_ data: Data, suggestedName: String, fileExtension: String) throws -> StoredFile {
         try ensureRoot()
 
-        var name = suggestedName.isEmpty ? "未命名" : suggestedName
+        // 名称来自剪贴板/拖放来源，可能带路径分隔符；压成单段文件名。
+        var name = suggestedName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty || name == "." || name == ".." { name = "未命名" }
         let ext = fileExtension.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
         if !ext.isEmpty, (name as NSString).pathExtension.lowercased() != ext.lowercased() {
             name += "." + ext
@@ -68,13 +73,15 @@ public final class DiskFileStorage: StashFileStoring {
     }
 
     public func remove(relativePath: String) throws {
-        let fileURL = absoluteURL(for: relativePath)
-        let folderURL = fileURL.deletingLastPathComponent()
-        // 删除项目所在的 uuid 子目录；防御性地避免误删 root。
-        if folderURL != rootDirectory, fileManager.fileExists(atPath: folderURL.path) {
-            try fileManager.removeItem(at: folderURL)
-        } else if fileManager.fileExists(atPath: fileURL.path) {
-            try fileManager.removeItem(at: fileURL)
+        // 只接受 `<uuid 子目录>/<文件名…>` 形式；首段必须是根目录下的直接子项，
+        // 避免异常路径（空、单段、`..`）把删除范围扩大到根目录或其外部。
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard let first = components.first,
+              !components.contains(".."), !components.contains(".") else { return }
+        let target = rootDirectory.appendingPathComponent(first)
+        // 正常项目删除整个 uuid 子目录；单段路径只删除该文件本身。
+        if fileManager.fileExists(atPath: target.path) {
+            try fileManager.removeItem(at: target)
         }
     }
 

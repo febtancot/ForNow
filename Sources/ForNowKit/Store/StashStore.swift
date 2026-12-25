@@ -14,13 +14,17 @@ public final class StashStore: ObservableObject {
     private let trashMetadataStore: TrashMetadataStoring
     private let now: () -> Date
     private let trashRetentionInterval: TimeInterval
+    /// 只有早于此时间创建的文字项才可能是旧拖放路径误建的 TXT 副本；nil 表示不设时间界限。
+    private let legacyTextDropCutoff: Date?
     public let fileStorage: StashFileStoring
 
     public init(metadataStore: StashMetadataStoring,
                 trashMetadataStore: TrashMetadataStoring,
                 fileStorage: StashFileStoring,
                 trashRetentionDays: Int = 30,
+                legacyTextDropCutoff: Date? = nil,
                 now: @escaping () -> Date = Date.init) {
+        self.legacyTextDropCutoff = legacyTextDropCutoff
         self.metadataStore = metadataStore
         self.trashMetadataStore = trashMetadataStore
         self.fileStorage = fileStorage
@@ -29,15 +33,25 @@ public final class StashStore: ObservableObject {
     }
 
     /// 默认实现：Application Support/ForNow 下的 JSON + Files 目录。
-    public static func makeDefault() -> StashStore {
+    public static func makeDefault(defaults: UserDefaults = .standard) -> StashStore {
         let metadata = JSONMetadataStore(fileURL: AppPaths.metadataURL())
         let trashMetadata = JSONTrashMetadataStore(fileURL: AppPaths.trashMetadataURL())
         let files = DiskFileStorage(rootDirectory: AppPaths.filesDirectory())
         let store = StashStore(metadataStore: metadata,
                                trashMetadataStore: trashMetadata,
-                               fileStorage: files)
+                               fileStorage: files,
+                               legacyTextDropCutoff: legacyTextDropCutoff(in: defaults))
         store.load()
         return store
+    }
+
+    /// 旧 TXT 拖放迁移的时间界限：首次运行带界限的版本时记下当前时间，之后固定不变。
+    /// 此后新建的文字项都是用户有意录入的，不再参与与 TXT 文件的对账。
+    static func legacyTextDropCutoff(in defaults: UserDefaults, now: Date = Date()) -> Date {
+        let key = "migration.legacyTextDropCutoff"
+        if let stored = defaults.object(forKey: key) as? Date { return stored }
+        defaults.set(now, forKey: key)
+        return now
     }
 
     // MARK: - 读取
@@ -187,6 +201,36 @@ public final class StashStore: ObservableObject {
         return (added, errors, duplicates)
     }
 
+    /// `addFiles(at:)` 的异步版本：复制与内容哈希在后台线程完成，大文件不阻塞界面。
+    /// 界面入口（拖入、粘贴、外部应用发送）应使用这一版本。
+    @discardableResult
+    public func importFiles(at urls: [URL]) async -> (added: [StashItem], errors: [Error], duplicates: [StashItem]) {
+        var managedDuplicates: [StashItem] = []
+        var pending: [URL] = []
+        for url in urls {
+            if let existing = existingItem(forManagedURL: url) {
+                managedDuplicates.append(existing)
+            } else {
+                pending.append(url)
+            }
+        }
+        let storage = fileStorage
+        let staged = await Task.detached(priority: .userInitiated) {
+            pending.map { url in Result { try Self.stagedItem(forFileAt: url, in: storage) } }
+        }.value
+        var created: [StashItem] = []
+        var errors: [Error] = []
+        for result in staged {
+            switch result {
+            case .success(let item): created.append(item)
+            case .failure(let error): errors.append(error)
+            }
+        }
+        let duplicates = uniqueItems(managedDuplicates + insert(created))
+        let added = created.compactMap { staged in items.first(where: { $0.id == staged.id }) }
+        return (added, errors, duplicates)
+    }
+
     /// 将剪贴板/内存中的图片数据写入暂存目录并入库；内容重复时不入库，
     /// `item` 为 nil、对应已有项目放入 `duplicates`。
     @discardableResult
@@ -215,6 +259,14 @@ public final class StashStore: ObservableObject {
         try makeItem(forFileAt: url)
     }
 
+    /// `stageFile(at:)` 的异步版本：复制与内容哈希在后台线程完成。
+    public func stageFileInBackground(at url: URL) async throws -> StashItem {
+        let storage = fileStorage
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.stagedItem(forFileAt: url, in: storage)
+        }.value
+    }
+
     /// 将图片数据写入暂存目录并生成项目，但不插入列表。
     public func stageImageData(_ data: Data, suggestedName: String, fileExtension: String) throws -> StashItem {
         let stored = try fileStorage.importData(data, suggestedName: suggestedName, fileExtension: fileExtension)
@@ -229,17 +281,26 @@ public final class StashStore: ObservableObject {
     }
 
     private func makeItem(forFileAt url: URL) throws -> StashItem {
+        try Self.stagedItem(forFileAt: url, in: fileStorage)
+    }
+
+    /// 复制文件并生成带内容哈希的项目。不触碰仓库状态，可在任意线程执行。
+    private nonisolated static func stagedItem(forFileAt url: URL,
+                                               in fileStorage: StashFileStoring) throws -> StashItem {
         let stored = try fileStorage.importFile(at: url)
+        let storedURL = fileStorage.absoluteURL(for: stored.relativePath)
         let kind = StashItem.inferredKind(forFileName: stored.originalName, isDirectory: url.hasDirectoryPath)
+        var item: StashItem
         switch kind {
         case .image:
-            let pixelSize = ImageMetadata.pixelSize(ofFileAt: fileStorage.absoluteURL(for: stored.relativePath))
-            return StashItem.makeImage(stored: stored, pixelSize: pixelSize)
+            item = StashItem.makeImage(stored: stored, pixelSize: ImageMetadata.pixelSize(ofFileAt: storedURL))
         case .audio:
-            return StashItem.makeAudio(stored: stored, durationSeconds: nil, displayName: stored.originalName)
+            item = StashItem.makeAudio(stored: stored, durationSeconds: nil, displayName: stored.originalName)
         default:
-            return StashItem.makeFile(stored: stored)
+            item = StashItem.makeFile(stored: stored)
         }
+        item.contentHash = ContentHasher.sha256Hex(ofFileAt: storedURL)
+        return item
     }
 
     // MARK: - 通用插入
@@ -254,7 +315,8 @@ public final class StashStore: ObservableObject {
         var toAdd: [StashItem] = []
         for var item in newItems {
             if item.isContentDeduplicatedFile, let url = absoluteURL(for: item) {
-                let hash = ContentHasher.sha256Hex(ofFileAt: url)
+                // 后台预备的项目已带哈希，不在主线程重复读取文件。
+                let hash = item.contentHash ?? ContentHasher.sha256Hex(ofFileAt: url)
                 item.contentHash = hash
                 if let hash, let existing = (items + toAdd).first(where: { $0.contentHash == hash }) {
                     if let relativePath = item.relativePath {
@@ -278,16 +340,29 @@ public final class StashStore: ObservableObject {
     /// 旧拖放路径曾把 Finder `.txt` 错误保存成文字项。只要当前已有对应 TXT 文件项，
     /// 就把内容完全相同、且未锁定的旧文字项移入应用内回收站。数据仍可恢复；锁定项不动。
     /// 每次加载执行一次，并在新 TXT（含文件重复项）进入哈希链路时立即执行。
+    /// 只处理早于 `legacyTextDropCutoff` 创建的文字项：之后录入的同内容文字是用户有意保留的。
     @discardableResult
     private func reconcileLegacyTextDropsMatchingTXTFiles() -> Int {
+        let candidates = items.filter { item in
+            guard item.kind == .text, !item.locked, item.text != nil else { return false }
+            if let legacyTextDropCutoff { return item.createdAt < legacyTextDropCutoff }
+            return true
+        }
+        // 没有候选文字项时不读任何文件；有候选时也只读体积可能匹配的 TXT，
+        // 避免在主线程把大日志整个载入内存（UTF-16 + BOM 最多约为 UTF-8 字节数的 2 倍）。
+        guard !candidates.isEmpty else { return 0 }
+        let largestCandidateBytes = candidates.map { $0.text?.utf8.count ?? 0 }.max() ?? 0
+        let byteLimit = Int64(largestCandidateBytes) * 4 + 16
+
         let txtContents = Set(items.compactMap { item -> String? in
-            guard Self.isTXTFile(item), let url = absoluteURL(for: item) else { return nil }
+            guard Self.isTXTFile(item), (item.byteSize ?? 0) <= byteLimit,
+                  let url = absoluteURL(for: item) else { return nil }
             return Self.normalizedTXTContents(at: url)
         })
         guard !txtContents.isEmpty else { return 0 }
 
-        let duplicateIDs = Set(items.compactMap { item -> UUID? in
-            guard item.kind == .text, !item.locked, let text = item.text,
+        let duplicateIDs = Set(candidates.compactMap { item -> UUID? in
+            guard let text = item.text,
                   txtContents.contains(Self.normalizedText(text)) else { return nil }
             return item.id
         })
@@ -443,11 +518,19 @@ public final class StashStore: ObservableObject {
     // MARK: - 私有
 
     private func persist() {
-        try? metadataStore.save(items)
+        do {
+            try metadataStore.save(items)
+        } catch {
+            NSLog("[ForNow] 暂存元数据写入失败：%@", error.localizedDescription)
+        }
     }
 
     private func persistTrash() {
-        try? trashMetadataStore.save(trashItems)
+        do {
+            try trashMetadataStore.save(trashItems)
+        } catch {
+            NSLog("[ForNow] 回收站元数据写入失败：%@", error.localizedDescription)
+        }
     }
 
     private func canonicalFileURL(_ url: URL) -> URL {

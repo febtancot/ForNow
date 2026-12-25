@@ -19,6 +19,13 @@ public protocol AudioTranscribing: Sendable {
 public actor LocalAudioTranscriber: AudioTranscribing {
     public init() {}
 
+    /// 当前系统与设备是否具备本地转写能力（macOS 26+ 且设备支持）。
+    /// 界面据此决定是否自动转写、是否显示转写入口。
+    public nonisolated static var isSupportedOnThisSystem: Bool {
+        guard #available(macOS 26.0, *) else { return false }
+        return SpeechTranscriber.isAvailable
+    }
+
     public func transcribe(fileURL: URL, localeIdentifier: String,
                            progress: @escaping @Sendable (AudioTranscription.Status) async -> Void) async throws -> String {
         guard #available(macOS 26.0, *) else {
@@ -33,20 +40,31 @@ public actor LocalAudioTranscriber: AudioTranscribing {
         try Task.checkCancellation()
         await progress(.preparing)
         let transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
-        let alreadyReserved = await AssetInventory.reservedLocales.contains(locale)
-        if !alreadyReserved { try await AssetInventory.reserve(locale: locale) }
+        try await reserveKeepingModel(for: locale)
+        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+            try await request.downloadAndInstall()
+        }
+        try Task.checkCancellation()
+        await progress(.transcribing)
+        return try await analyze(fileURL: fileURL, transcriber: transcriber)
+    }
+
+    /// 预留当前转写语言并一直保留：预留期间系统不会回收语言模型，后续录音无需重新下载。
+    /// 预留名额有限；名额用尽时释放本应用此前预留的其他语言（用户已换语言）后重试一次。
+    @available(macOS 26.0, *)
+    private func reserveKeepingModel(for locale: Locale) async throws {
+        if await AssetInventory.reservedLocales.contains(locale) { return }
         do {
-            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-                try await request.downloadAndInstall()
-            }
-            try Task.checkCancellation()
-            await progress(.transcribing)
-            let text = try await analyze(fileURL: fileURL, transcriber: transcriber)
-            if !alreadyReserved { await AssetInventory.release(reservedLocale: locale) }
-            return text
+            try await AssetInventory.reserve(locale: locale)
         } catch {
-            if !alreadyReserved { await AssetInventory.release(reservedLocale: locale) }
-            throw error
+            for other in await AssetInventory.reservedLocales where other != locale {
+                await AssetInventory.release(reservedLocale: other)
+            }
+            do {
+                try await AssetInventory.reserve(locale: locale)
+            } catch {
+                throw LocalTranscriptionError.unavailable("无法为所选语言准备本地模型，请稍后重试或更换转写语言")
+            }
         }
     }
 

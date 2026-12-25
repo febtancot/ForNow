@@ -130,7 +130,8 @@ final class NotchController: ObservableObject {
                 self?.applyFullScreenCoverage(coveredDisplayIDs)
             }
         )
-        fullScreenVisibilityMonitor?.start()
+        // 允许在全屏中显示时检测结果用不上，不启动轮询。
+        if !allowsFullScreenPresentation { fullScreenVisibilityMonitor?.start() }
         refreshDayDropAvailability()
         panelWidth = clampedPanelWidth(panelWidth)
     }
@@ -506,7 +507,7 @@ final class NotchController: ObservableObject {
             }
         }
         fullScreenCoveredDisplayIDs.formIntersection(Set(availableIDs))
-        fullScreenVisibilityMonitor?.refreshNow()
+        if !allowsFullScreenPresentation { fullScreenVisibilityMonitor?.refreshNow() }
     }
 
     private func prepareTransientWindowForOpen(requestedDisplayID: String?) -> String? {
@@ -601,10 +602,11 @@ final class NotchController: ObservableObject {
         windows.values.forEach { $0.setFullScreenParticipationEnabled(enabled) }
 
         if enabled {
+            fullScreenVisibilityMonitor?.stop()
             fullScreenCoveredDisplayIDs.removeAll()
             windows.values.forEach { $0.orderFrontRegardless() }
         } else {
-            fullScreenVisibilityMonitor?.refreshNow()
+            fullScreenVisibilityMonitor?.start()
         }
     }
 
@@ -747,6 +749,15 @@ final class NotchController: ObservableObject {
         // 输入条聚焦时，除 Esc 和回车外的按键都交给文本框原生处理。
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
+            // 只处理发给面板窗口本身的按键。备注编辑 sheet、设置、文本预览、Quick Look
+            // 都是独立窗口，其中的 ⌘V/⌘A/Delete/Esc 必须交还给各自的文本框。
+            guard let activeDisplayID = self.activeDisplayID,
+                  let panel = self.windows[activeDisplayID],
+                  event.window === panel else { return event }
+            // 输入法组字中（如拼音未上屏）：回车/Esc 属于输入法，不能当作提交或清空。
+            if let input = panel.firstResponder as? NSTextInputClient, input.hasMarkedText() {
+                return event
+            }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if self.draftModel.isTyping {
                 if event.keyCode == 53, flags.isEmpty { // Esc：退出输入模式
@@ -792,21 +803,31 @@ final class NotchController: ObservableObject {
             guard let self else { return }
             var items: [StashItem] = []
             var managedDuplicates: [StashItem] = []
+            var failureCount = 0
             for provider in providers {
                 switch await self.stagedItem(for: provider) {
                 case .item(let item):
                     items.append(item)
                 case .duplicate(let existing):
                     managedDuplicates.append(existing)
+                case .failed:
+                    failureCount += 1
                 case nil:
                     break
                 }
             }
             let contentDuplicates = self.store.insert(items)
             let duplicates = self.uniqueItems(managedDuplicates + contentDuplicates)
-            guard !items.isEmpty || !duplicates.isEmpty else { return }
+            guard !items.isEmpty || !duplicates.isEmpty else {
+                if failureCount > 0 { self.feedback("\(failureCount) 项无法暂存") }
+                return
+            }
             let addedCount = items.count - contentDuplicates.count
-            if duplicates.isEmpty {
+            if failureCount > 0 {
+                // 有失败项时不自动收起，让用户看到哪些没有进来。
+                if !duplicates.isEmpty { self.selection = Set(duplicates.map(\.id)) }
+                self.feedback("已暂存 \(addedCount) 项，\(failureCount) 项失败")
+            } else if duplicates.isEmpty {
                 self.feedback("已暂存 \(addedCount) 项")
                 if self.openedByDrag { self.scheduleAutoClose() }
             } else {
@@ -829,6 +850,7 @@ final class NotchController: ObservableObject {
     private enum StagedDrop {
         case item(StashItem)
         case duplicate(StashItem)
+        case failed
     }
 
     private struct TemporaryDropFile {
@@ -843,11 +865,12 @@ final class NotchController: ObservableObject {
             if let existing = store.existingItem(forManagedURL: url) {
                 return .duplicate(existing)
             }
-            return (try? store.stageFile(at: url)).map(StagedDrop.item)
+            return await stagedFile(at: url)
         }
         if let audioFile = await loadAudioFileRepresentation(provider) {
-            defer { try? FileManager.default.removeItem(at: audioFile.directory) }
-            return (try? store.stageFile(at: audioFile.url)).map(StagedDrop.item)
+            let staged = await stagedFile(at: audioFile.url)
+            try? FileManager.default.removeItem(at: audioFile.directory)
+            return staged
         }
         if let audio = await loadAudioData(provider) {
             return (try? store.stageAudioData(audio.data,
@@ -867,6 +890,15 @@ final class NotchController: ObservableObject {
             return .item(StashItem.makeText(text))
         }
         return nil
+    }
+
+    /// 复制与哈希在后台完成；失败时返回 `.failed`，由调用方统一提示。
+    private func stagedFile(at url: URL) async -> StagedDrop {
+        do {
+            return .item(try await store.stageFileInBackground(at: url))
+        } catch {
+            return .failed
+        }
     }
 
     private func loadURL(_ provider: NSItemProvider) async -> URL? {
@@ -976,23 +1008,29 @@ final class NotchController: ObservableObject {
     // MARK: - 粘贴入库
 
     private func handlePaste() {
+        // 先同步读出剪贴板内容，再异步入库：文件复制在后台，期间剪贴板变化不影响本次粘贴。
         let content = PasteboardImporter.classify(NSPasteboardReader())
-        let result = PasteboardCommit.commit(content, to: store)
-        if result.addedCount > 0 || !result.duplicates.isEmpty {
-            if result.duplicates.isEmpty {
-                feedback(pasteMessage(for: content))
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await PasteboardCommit.commit(content, to: self.store)
+            if result.addedCount > 0 || !result.duplicates.isEmpty {
+                if result.duplicates.isEmpty {
+                    self.feedback(self.pasteMessage(for: content, addedCount: result.addedCount))
+                } else {
+                    self.selection = Set(result.duplicates.map(\.id))
+                    self.feedback(self.duplicateFeedback(added: result.addedCount, duplicates: result.duplicates))
+                }
             } else {
-                selection = Set(result.duplicates.map(\.id))
-                feedback(duplicateFeedback(added: result.addedCount, duplicates: result.duplicates))
+                NSSound.beep()
             }
-        } else {
-            NSSound.beep()
         }
     }
 
-    private func pasteMessage(for content: PasteboardContent) -> String {
+    private func pasteMessage(for content: PasteboardContent, addedCount: Int) -> String {
         switch content {
-        case .files(let urls): return "已暂存 \(urls.count) 个文件"
+        case .files(let urls):
+            let failed = urls.count - addedCount
+            return failed > 0 ? "已暂存 \(addedCount) 个文件，\(failed) 个失败" : "已暂存 \(addedCount) 个文件"
         case .image: return "已暂存图片"
         case .link: return "已暂存链接"
         case .text: return "已暂存文字"
@@ -1009,8 +1047,8 @@ final class NotchController: ObservableObject {
             close()
             return
         }
-        if let url = URL(string: trimmed), url.scheme?.lowercased().hasPrefix("http") == true {
-            store.addLink(urlString: trimmed, title: nil)
+        if let link = WebLinkDetector.webURLString(from: trimmed) {
+            store.addLink(urlString: link, title: nil)
         } else {
             store.addText(draftModel.draft)
         }
@@ -1034,7 +1072,10 @@ final class NotchController: ObservableObject {
     func toggleRecording(on displayID: String? = nil) {
         if recorder.isRecording {
             if let item = recorder.stopAndStash() {
-                if settings.automaticallyTranscribeRecordings, item.transcription?.text == nil {
+                // 系统不支持本地转写时不自动入队，避免每条录音都挂一条"不支持"提示。
+                if settings.automaticallyTranscribeRecordings,
+                   LocalAudioTranscriber.isSupportedOnThisSystem,
+                   item.transcription?.text == nil {
                     transcribeAudio(item)
                 }
                 feedback("已录制 · \(item.durationText ?? "")")
@@ -1050,6 +1091,12 @@ final class NotchController: ObservableObject {
             audioPlayer.stop()
             recorder.start()
         }
+    }
+
+    /// 应用退出前调用：把进行中的录音停止并入库。
+    func finishRecordingBeforeTermination() {
+        guard recorder.isRecording else { return }
+        recorder.stopAndStash()
     }
 
     // MARK: - 面板内音频播放
@@ -1123,7 +1170,12 @@ final class NotchController: ObservableObject {
     private func scheduleAutoClose() {
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_100_000_000)
-            self?.close()
+            // 等待期间用户可能已接手面板（重新打开、开始打字、选中项目）；
+            // 此时收起会清空草稿和选择，只在仍是"拖入展开且无人操作"时才收起。
+            guard let self, self.isOpen, self.openedByDrag,
+                  !self.draftModel.isTyping, self.draftModel.draft.isEmpty,
+                  self.selection.isEmpty else { return }
+            self.close()
         }
     }
 }

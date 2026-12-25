@@ -82,13 +82,24 @@ final class RecordingController: ObservableObject {
         isRecording = false
         let duration = recorder.currentTime
         recorder.stop()
-        guard duration >= 0.5, let url = tempURL, let data = try? Data(contentsOf: url) else {
+        guard duration >= 0.5, let url = tempURL else {
             cleanup()
             return nil
         }
-        cleanup()
-        let stamp = Self.stampFormatter.string(from: Date())
-        return try? store.addAudio(data: data, suggestedName: "录音-\(stamp)", durationSeconds: duration)
+        do {
+            let data = try Data(contentsOf: url)
+            let stamp = Self.stampFormatter.string(from: Date())
+            let item = try store.addAudio(data: data, suggestedName: "录音-\(stamp)", durationSeconds: duration)
+            cleanup()
+            return item
+        } catch {
+            // 入库失败（如磁盘已满）：保留临时录音文件并在 Finder 中显示，让用户可以手动取回。
+            NSLog("[ForNow] 录音入库失败：%@", error.localizedDescription)
+            cleanup(keepingRecordingFile: true)
+            feedback("录音保存失败，原始文件已在 Finder 中显示")
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            return nil
+        }
     }
 
     private func begin() {
@@ -126,11 +137,11 @@ final class RecordingController: ObservableObject {
         }
     }
 
-    private func cleanup() {
+    private func cleanup(keepingRecordingFile: Bool = false) {
         ticker?.invalidate()
         ticker = nil
         elapsedSeconds = 0
-        if let url = tempURL { try? FileManager.default.removeItem(at: url) }
+        if !keepingRecordingFile, let url = tempURL { try? FileManager.default.removeItem(at: url) }
         tempURL = nil
         recorder = nil
     }

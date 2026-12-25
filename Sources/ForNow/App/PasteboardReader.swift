@@ -34,14 +34,8 @@ struct NSPasteboardReader: PasteboardReading {
             return url.absoluteString
         }
         // 纯文本恰好是 http(s) 链接时也视为链接。
-        if let string = pasteboard.string(forType: .string) {
-            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
-               scheme == "http" || scheme == "https" {
-                return url.absoluteString
-            }
-        }
-        return nil
+        // 带空格/换行的文字（如以网址开头的笔记）不算链接，按文字保存原文。
+        return pasteboard.string(forType: .string).flatMap(WebLinkDetector.webURLString(from:))
     }
 
     func plainText() -> String? {
@@ -52,12 +46,13 @@ struct NSPasteboardReader: PasteboardReading {
 /// 将归类后的剪贴板内容写入仓库。
 @MainActor
 enum PasteboardCommit {
+    /// 文件复制与哈希在后台完成，其余类型立即入库。
     /// - Returns: 实际入库数量与遇到的重复项（对应仓库中已有的项目，未入库）。
     @discardableResult
-    static func commit(_ content: PasteboardContent, to store: StashStore) -> (addedCount: Int, duplicates: [StashItem]) {
+    static func commit(_ content: PasteboardContent, to store: StashStore) async -> (addedCount: Int, duplicates: [StashItem]) {
         switch content {
         case .files(let urls):
-            let result = store.addFiles(at: urls)
+            let result = await store.importFiles(at: urls)
             return (result.added.count, result.duplicates)
         case .image(let data, let ext):
             if let result = try? store.addImageData(data, suggestedName: "剪贴板图片", fileExtension: ext) {

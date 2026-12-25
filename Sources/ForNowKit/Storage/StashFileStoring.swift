@@ -15,7 +15,8 @@ public enum FileStorageError: LocalizedError, Equatable {
 }
 
 /// 管理暂存目录中真实文件的复制、定位与删除。
-public protocol StashFileStoring: AnyObject {
+/// 复制与读取可能在后台线程执行，实现必须线程安全。
+public protocol StashFileStoring: AnyObject, Sendable {
     var rootDirectory: URL { get }
 
     /// 将外部文件/文件夹复制进暂存目录。

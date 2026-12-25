@@ -191,7 +191,9 @@ Sparkle EdDSA 私钥、Cloudflare Pages 权限和产品站源码。
 3. 将私钥保存在 Keychain，并离线备份；不要提交私钥。
 4. 使用 `xcrun notarytool store-credentials "ForNowNotary" ...` 保存 Apple 公证凭据。
 5. 运行 `npx wrangler whoami`，确认当前账号可以部署 Cloudflare Pages 项目 `fornow`。
-6. 确认产品站源码位于 `~/AI projects/fornow_site/`。
+6. 确认产品站源码位于 `~/AI projects/fornow_site/`（其他位置可用环境变量 `SITE_SRC` 指定），
+   其中包含 `tools/prepare-site.mjs` 和可执行的 `deploy.sh`。
+7. 确认已安装 `node`。发布脚本会在构建前检查以上依赖，缺失时立即报错。
 
 ### 发布新版本
 
@@ -204,7 +206,7 @@ Sparkle EdDSA 私钥、Cloudflare Pages 权限和产品站源码。
    NOTARY_PROFILE=ForNowNotary ./Scripts/make_release.sh
    ```
 
-5. 验证 appcast 和 DMG：
+5. 脚本结束前会确认线上 appcast 已包含新版本安装包，未出现时以非零状态退出。也可手动验证 appcast 和 DMG：
 
    ```bash
    curl -fsSL https://fornow.liveby.app/updates/appcast.xml

@@ -17,12 +17,10 @@ public final class JSONMetadataStore: StashMetadataStoring {
     }
 
     public func load() throws -> [StashItem] {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return [] }
-        let data = try Data(contentsOf: fileURL)
-        guard !data.isEmpty else { return [] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode([StashItem].self, from: data)
+        // 逐条容错：单条记录不可读只跳过该条；读不完整的原文件会先备份。
+        try ResilientJSONArray.load(StashItem.self, from: fileURL, fileManager: fileManager) {
+            try save($0)
+        }
     }
 
     public func save(_ items: [StashItem]) throws {

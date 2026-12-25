@@ -7,7 +7,9 @@
 # 前置（一次性，见 README「发布新版本」）：
 #   - Keychain 中已有 Sparkle EdDSA 私钥（generate_keys 生成，公钥在 app Info.plist 的 SUPublicEDKey）
 #   - wrangler 已登录（npx wrangler whoami），Pages 项目 fornow 绑定 fornow.liveby.app
-#   - 产品站点源码在 ~/AI projects/fornow_site/（本脚本只做机械替换，changelog 新条目需人工添加）
+#   - 已安装 node；产品站点源码在 ~/AI projects/fornow_site/（可用 SITE_SRC 覆盖），其中
+#     tools/prepare-site.mjs 负责组装部署目录、deploy.sh <目录> 负责部署
+#     （本脚本只做机械替换，changelog 新条目需人工添加）
 #
 # 铁律：
 #   - 永不删除 updates/ 里的历史 DMG（增量更新 .delta 依赖它们）
@@ -17,13 +19,17 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 APP_NAME="ForNow"
-SITE_SRC="$HOME/AI projects/fornow_site"
+SITE_SRC="${SITE_SRC:-$HOME/AI projects/fornow_site}"
 SITE_URL="https://fornow.liveby.app"
 SPARKLE_VERSION="2.9.5"
 # 工具目录路径必须稳定：Keychain 授权（ACL）绑定二进制路径，换路径会重新弹授权框。
 TOOLS_DIR="$HOME/Library/Caches/ForNow/sparkle-${SPARKLE_VERSION}"
 
+# 预检：构建+公证要跑几分钟，依赖缺失必须在那之前报错。
 [ -d "$SITE_SRC" ] || { echo "error: 未找到站点源码 $SITE_SRC"; exit 1; }
+command -v node >/dev/null || { echo "error: 未找到 node（组装站点需要）"; exit 1; }
+[ -f "$SITE_SRC/tools/prepare-site.mjs" ] || { echo "error: 未找到 $SITE_SRC/tools/prepare-site.mjs"; exit 1; }
+[ -x "$SITE_SRC/deploy.sh" ] || { echo "error: 未找到可执行的 $SITE_SRC/deploy.sh"; exit 1; }
 
 # ── 1. 准备 Sparkle 工具（幂等：已存在则跳过）────────────────────────────
 ZIP_URL="https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-for-Swift-Package-Manager.zip"
@@ -52,6 +58,9 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 # 与官网部署共用资产清单，保留统计页面、Worker 和历史更新包。
 node "$SITE_SRC/tools/prepare-site.mjs" "$STAGE"
+# 不依赖资产清单是否带出这两个目录（全新检出时可能还没有）。
+mkdir -p "$STAGE/updates" "$STAGE/downloads"
+[ -f "$STAGE/index.html" ] || { echo "error: 部署目录缺少 index.html，prepare-site 未按预期输出到 $STAGE"; exit 1; }
 
 # ── 4. 放入新 DMG + 发布说明（与 DMG 同名、.md，自动嵌入 appcast）──────────
 cp "$DMG" "$STAGE/updates/"
@@ -84,20 +93,31 @@ echo "==> 生成 appcast（首次会弹 Keychain 授权框，请选“始终允�
 sed -i '' "s|downloads/${APP_NAME}-[0-9.]*\.dmg|downloads/${APP_NAME}-${VERSION}.dmg|g" "$STAGE/index.html"
 sed -i '' "s|下载 ForNow [0-9.]*|下载 ForNow ${VERSION}|g" "$STAGE/index.html"
 
-# ── 7. 部署到 Cloudflare Pages ───────────────────────────────────────────
-# 从临时目录（非 git 仓库）部署并显式指定 --branch main：否则 wrangler 会把
-# 当前 git 分支名当预览部署别名，生产域（fornow.liveby.app）不更新。
-echo "==> 部署到 Cloudflare Pages（项目 fornow，生产分支 main）"
-"$SITE_SRC/deploy.sh" "$STAGE"
-
-# ── 8. 把更新产物落回站点源目录（updates/ 与 downloads/，供下次发布延续）───
-mkdir -p "$SITE_SRC/updates"
+# ── 7. 把更新产物落回站点源目录（updates/ 与 downloads/，供下次发布延续）───
+# 先落回再部署：站点源目录始终包含即将上线的安装包与 appcast，
+# 部署中断后重跑、或单独运行站点部署，都不会发布缺少本版本的更新源。
+mkdir -p "$SITE_SRC/updates" "$SITE_SRC/downloads"
 cp -R "$STAGE/updates/." "$SITE_SRC/updates/"
 cp "$DMG" "$SITE_SRC/downloads/${APP_NAME}-${VERSION}.dmg"
 
-# ── 9. 验证输出 ─────────────────────────────────────────────────────────
-echo "==> 完成。验证："
+# ── 8. 部署到 Cloudflare Pages ───────────────────────────────────────────
+# 部署由站点仓库的 deploy.sh 负责（生产分支与项目名在其中维护），这里只传入组装好的目录。
+echo "==> 部署到 Cloudflare Pages"
+"$SITE_SRC/deploy.sh" "$STAGE"
+
+# ── 9. 验证线上 appcast 已包含本版本 ─────────────────────────────────────
+# 只看请求成功不够：旧 appcast 同样能取到。必须确认其中出现了本次的安装包。
+echo "==> 验证线上更新源"
 echo "    appcast: $SITE_URL/updates/appcast.xml"
 echo "    DMG:     $SITE_URL/downloads/${APP_NAME}-${VERSION}.dmg"
-curl -fsSL "$SITE_URL/updates/appcast.xml" | head -5 \
-  || echo "    （CDN 缓存可能未刷新，稍等 1–2 分钟再试）"
+for attempt in 1 2 3 4 5 6; do
+  if curl -fsSL "$SITE_URL/updates/appcast.xml" | grep -q "${APP_NAME}-${VERSION}.dmg"; then
+    echo "==> 完成：线上 appcast 已包含 ${VERSION}"
+    exit 0
+  fi
+  echo "    线上 appcast 尚未出现 ${VERSION}（第 ${attempt}/6 次，20 秒后重试）"
+  sleep 20
+done
+echo "error: 线上 appcast 仍不包含 ${APP_NAME}-${VERSION}.dmg。"
+echo "       可能是 CDN 缓存，也可能是 deploy.sh 没有部署传入的目录；请检查后再确认发布结果。"
+exit 1

@@ -170,10 +170,13 @@ struct StashItemRow: View {
                     Label("复制转写文字", systemImage: "doc.on.doc")
                 }
             }
-            Button { controller.transcribeAudio(item) } label: {
-                Label(item.transcription == nil ? "本地转写" : "重新转写", systemImage: "waveform.badge.magnifyingglass")
+            // 系统不支持本地转写时不提供入口（已有的转写文字仍可查看和复制）。
+            if LocalAudioTranscriber.isSupportedOnThisSystem {
+                Button { controller.transcribeAudio(item) } label: {
+                    Label(item.transcription == nil ? "本地转写" : "重新转写", systemImage: "waveform.badge.magnifyingglass")
+                }
+                .disabled(item.transcription?.status.isInProgress == true)
             }
-            .disabled(item.transcription?.status.isInProgress == true)
         }
         if item.kind == .file || item.kind == .image || item.kind == .link {
             Button {

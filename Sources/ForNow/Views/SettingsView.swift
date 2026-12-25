@@ -16,11 +16,18 @@ struct SettingsView: View {
         Form {
             Section("本地转写") {
                 Toggle("录音完成后自动转写", isOn: $settings.automaticallyTranscribeRecordings)
+                    .disabled(!LocalAudioTranscriber.isSupportedOnThisSystem)
                 Picker("转写语言", selection: $settings.transcriptionLocaleIdentifier) {
                     Text("跟随系统语言").tag("")
                     Text("中文（普通话）").tag("zh-CN")
                     Text("中文（粤语）").tag("yue-CN")
                     Text("English").tag("en-US")
+                }
+                .disabled(!LocalAudioTranscriber.isSupportedOnThisSystem)
+                if !LocalAudioTranscriber.isSupportedOnThisSystem {
+                    Text("当前系统或设备不支持本地转写，录音不会自动转写。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
                 Text("需要 macOS 26 及支持的设备和语言。首次使用可能联网下载语言模型；音频和转写文字保存在本机。")
                     .font(.caption)

@@ -574,6 +574,101 @@ final class StashStoreTests: XCTestCase {
         XCTAssertTrue(reloaded.trashItems.isEmpty)
     }
 
+    func testLegacyTXTReconciliationIgnoresTextCreatedAfterCutoff() throws {
+        let cutoff = Date()
+        let store = StashStore(metadataStore: JSONMetadataStore(fileURL: metadataURL),
+                               trashMetadataStore: JSONTrashMetadataStore(fileURL: trashMetadataURL),
+                               fileStorage: DiskFileStorage(rootDirectory: filesDir),
+                               legacyTextDropCutoff: cutoff)
+        let legacy = StashItem.makeText("same content", createdAt: cutoff.addingTimeInterval(-60))
+        let intentional = StashItem.makeText("same content", createdAt: cutoff.addingTimeInterval(60))
+        store.insert([legacy, intentional])
+
+        let file = try makeSourceFile(named: "cutoff.txt", contents: "same content")
+        store.addFiles(at: [file])
+
+        XCTAssertTrue(store.items.contains { $0.id == intentional.id })
+        XCTAssertFalse(store.items.contains { $0.id == legacy.id })
+        XCTAssertEqual(store.trashItems.map(\.id), [legacy.id])
+    }
+
+    func testLegacyTextDropCutoffIsRecordedOnceAndThenStable() {
+        let suiteName = "ForNowTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let first = Date(timeIntervalSince1970: 1_000)
+
+        XCTAssertEqual(StashStore.legacyTextDropCutoff(in: defaults, now: first), first)
+        XCTAssertEqual(StashStore.legacyTextDropCutoff(in: defaults, now: Date(timeIntervalSince1970: 9_000)), first)
+    }
+
+    // MARK: 后台导入
+
+    func testImportFilesStagesOffMainAndDeduplicates() async throws {
+        let store = makeStore()
+        let a = try makeSourceFile(named: "a.txt", contents: "alpha")
+        let b = try makeSourceFile(named: "b.txt", contents: "beta")
+        let missing = tempRoot.appendingPathComponent("src/missing.txt")
+
+        let first = await store.importFiles(at: [a, b, missing])
+        XCTAssertEqual(first.added.map(\.displayName), ["a.txt", "b.txt"])
+        XCTAssertEqual(first.errors.count, 1)
+        XCTAssertTrue(first.duplicates.isEmpty)
+        XCTAssertEqual(store.items.map(\.displayName), ["a.txt", "b.txt"])
+        XCTAssertTrue(store.items.allSatisfy { $0.contentHash != nil })
+
+        let second = await store.importFiles(at: [a])
+        XCTAssertTrue(second.added.isEmpty)
+        XCTAssertEqual(second.duplicates.map(\.displayName), ["a.txt"])
+        XCTAssertEqual(store.items.count, 2)
+        // 重复项的暂存副本已清理，磁盘上只剩两个项目目录。
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: filesDir.path).count, 2)
+    }
+
+    // MARK: 元数据损坏保护
+
+    func testUnreadableRecordIsSkippedAndOriginalFileBackedUp() throws {
+        let store = makeStore()
+        store.addText("keep me")
+        var records = try JSONSerialization.jsonObject(with: Data(contentsOf: metadataURL)) as! [[String: Any]]
+        var unknown = records[0]
+        unknown["id"] = UUID().uuidString
+        unknown["kind"] = "kindFromNewerVersion"
+        records.append(unknown)
+        try JSONSerialization.data(withJSONObject: records).write(to: metadataURL)
+
+        let reloaded = makeStore()
+        reloaded.load()
+
+        XCTAssertEqual(reloaded.items.map(\.text), ["keep me"])
+        let backups = try unreadableBackups()
+        XCTAssertEqual(backups.count, 1)
+        let preserved = try JSONSerialization.jsonObject(with: Data(contentsOf: backups[0])) as! [[String: Any]]
+        XCTAssertEqual(preserved.count, 2) // 备份里仍有那条读不出的记录
+    }
+
+    func testCorruptMetadataIsMovedAsideInsteadOfOverwritten() throws {
+        let corrupt = Data("{ this is not a metadata array".utf8)
+        try corrupt.write(to: metadataURL)
+
+        let store = makeStore()
+        store.load()
+        XCTAssertTrue(store.items.isEmpty)
+        store.addText("written after corruption")
+
+        let backups = try unreadableBackups()
+        XCTAssertEqual(backups.count, 1)
+        XCTAssertEqual(try Data(contentsOf: backups[0]), corrupt)
+        let reloaded = makeStore()
+        reloaded.load()
+        XCTAssertEqual(reloaded.items.map(\.text), ["written after corruption"])
+    }
+
+    private func unreadableBackups() throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: tempRoot, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("metadata.unreadable-") }
+    }
+
     // MARK: helpers
 
     private func makeSourceFile(named name: String, contents: String, subfolder: String? = nil) throws -> URL {

@@ -53,6 +53,30 @@ final class DiskFileStorageTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: storage.absoluteURL(for: b.relativePath).path))
     }
 
+    func testRemoveIgnoresMalformedRelativePaths() throws {
+        let a = try storage.importData(Data(count: 10), suggestedName: "a", fileExtension: "bin")
+        let outside = root.deletingLastPathComponent()
+            .appendingPathComponent("ForNowOutside-\(UUID().uuidString).bin")
+        try Data(count: 1).write(to: outside)
+        defer { try? FileManager.default.removeItem(at: outside) }
+
+        try storage.remove(relativePath: "")
+        try storage.remove(relativePath: "/")
+        try storage.remove(relativePath: "..")
+        try storage.remove(relativePath: "../\(outside.lastPathComponent)")
+        try storage.remove(relativePath: "./\(a.relativePath)")
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storage.absoluteURL(for: a.relativePath).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+    }
+
+    func testImportDataFlattensPathSeparatorsInName() throws {
+        let stored = try storage.importData(Data(count: 3), suggestedName: "a/b:c", fileExtension: "png")
+        XCTAssertEqual(stored.originalName, "a-b-c.png")
+        XCTAssertEqual(stored.relativePath.split(separator: "/").count, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storage.absoluteURL(for: stored.relativePath).path))
+    }
+
     func testRemoveAllEmptiesRoot() throws {
         _ = try storage.importData(Data(count: 10), suggestedName: "a", fileExtension: "bin")
         try storage.removeAll()
