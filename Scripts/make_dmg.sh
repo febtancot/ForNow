@@ -27,7 +27,9 @@ echo "==> 签名身份：$SIGN_ID"
 echo "==> XcodeGen"
 xcodegen generate >/dev/null
 echo "==> Building $CONFIG"
-xcodebuild -scheme "$APP_NAME" -configuration "$CONFIG" -derivedDataPath "$DERIVED" build >/dev/null
+# 分发包必须是 Universal：不显式指定时 xcodebuild 只构建本机架构（Apple 芯片上仅 arm64）。
+xcodebuild -scheme "$APP_NAME" -configuration "$CONFIG" -derivedDataPath "$DERIVED" \
+  ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO build >/dev/null
 
 APP="$DERIVED/Build/Products/$CONFIG/$APP_NAME.app"
 [ -d "$APP" ] || { echo "error: 未找到 $APP"; exit 1; }
@@ -43,6 +45,11 @@ else
   codesign --force --entitlements "$ENTITLEMENTS" --sign "-" "$APP"
 fi
 codesign --verify --strict "$APP" && echo "    签名校验 OK"
+APP_ARCHS="$(lipo -archs "$APP/Contents/MacOS/$APP_NAME")"
+case "$APP_ARCHS" in
+  *arm64*x86_64*|*x86_64*arm64*) echo "    架构: $APP_ARCHS" ;;
+  *) echo "error: 主程序不是 Universal（$APP_ARCHS），停止打包。" >&2; exit 1 ;;
+esac
 "$PWD/Scripts/verify_microphone_permissions.sh" "$APP"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || echo 0.0.0)"
